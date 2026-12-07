@@ -40,3 +40,46 @@ export function clientWritablePaymentStatus(
 ): 'free' | 'unpaid' {
   return (status ?? '').trim() === 'free' ? 'free' : 'unpaid';
 }
+
+/**
+ * How an admin-supplied `payment_status` on POST /api/reports/start is applied.
+ *
+ * Admins may grant `paid` / `promo` / `bypass` on purpose. The report page cannot:
+ * it always posts `clientWritablePaymentStatus`, which is `unpaid` or `free`.
+ * Treating that collapsed value as the grant replaces a real one, and the payment
+ * reconcile cron only re-scans pending Ziina rows, so the report stays unpaid.
+ */
+export type AdminPaymentDecision =
+  | { action: 'use'; status: string }
+  | { action: 'keep-grant'; status: string };
+
+export function adminPaymentStatusDecision(
+  requested: string | null | undefined,
+  existing: string | null | undefined,
+): AdminPaymentDecision | null {
+  if (typeof requested !== 'string') return null;
+  const next = requested.trim();
+  if (!next) return null;
+  if (isEntitledPaymentStatus(next) || !isEntitledPaymentStatus(existing)) {
+    return { action: 'use', status: next };
+  }
+  return { action: 'keep-grant', status: (existing ?? '').trim() };
+}
+
+/**
+ * Provider written by reports/start. A retry that keeps an already-paid row must
+ * not relabel a subscription grant as a new Ziina charge.
+ */
+export function paymentProviderForReportStart(args: {
+  trustedPaymentStatus: string;
+  subscriptionGranted: boolean;
+  existingPaymentStatus: string | null | undefined;
+  existingPaymentProvider: string | null | undefined;
+}): string | null {
+  if (args.trustedPaymentStatus !== 'paid') return args.existingPaymentProvider ?? null;
+  if (args.subscriptionGranted) return 'subscription';
+  if ((args.existingPaymentStatus ?? '').trim() === 'paid' && args.existingPaymentProvider) {
+    return args.existingPaymentProvider;
+  }
+  return 'ziina';
+}
