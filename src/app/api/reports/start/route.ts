@@ -29,7 +29,7 @@ import { acquireLock, releaseLock } from '@/lib/redis/locks';
 import { appendReportGenerationLog, clearReportGenerationLog } from '@/lib/observability/generationLog';
 import { inferReportGenerationErrorCode, markReportAsFailed } from '@/lib/reports/reportErrors';
 import { getPromoDiscount, hasUserRedeemed, redeemPromoCode, oncePerUserOrderId } from '@/lib/promo/server';
-import { isEntitledPaymentStatus } from '@/lib/reports/entitlement';
+import { adminPaymentStatusDecision, isEntitledPaymentStatus, paymentProviderForReportStart } from '@/lib/reports/entitlement';
 import { resolveReportTimezoneOffset } from '@/lib/utils/timezoneOffset';
 import { decideAfterPromoRedeem } from '@/lib/promo/redeemGate';
 import { decideFreeReportClaim } from '@/lib/reports/freeReportGate';
@@ -222,8 +222,19 @@ async function resolveTrustedPaymentStatus(
   isAdmin: boolean,
   allowE2ESelfGrant: boolean,
 ): Promise<string> {
-  if (isAdmin && typeof body.payment_status === 'string' && body.payment_status.trim() !== '') {
-    return body.payment_status.trim();
+  // Admins may set an entitled status on purpose. The report page always sends the
+  // collapsed browser value ('unpaid' or 'free'). Accepting that overwrites a
+  // paid/promo/bypass grant, and reconcile never re-scans the completed Ziina row.
+  if (isAdmin) {
+    const decision = adminPaymentStatusDecision(
+      typeof body.payment_status === 'string' ? body.payment_status : undefined,
+      existing?.payment_status,
+    );
+    if (decision?.action === 'use') return decision.status;
+    if (decision?.action === 'keep-grant') {
+      if (await hasCompletedZiinaPayment(db, reportId, userId)) return 'paid';
+      return decision.status;
+    }
   }
 
   // Non-production e2e only: the bypass/service principal may grant itself 'bypass'
@@ -782,12 +793,12 @@ export async function POST(request: NextRequest) {
       ...(forecastStartForRow ? { report_start_date: forecastStartForRow } : {}),
       status: 'generating',
       payment_status: trustedPaymentStatus,
-      payment_provider:
-        trustedPaymentStatus === 'paid'
-          ? subscriptionGranted
-            ? 'subscription'
-            : 'ziina'
-          : existing?.payment_provider ?? null,
+      payment_provider: paymentProviderForReportStart({
+        trustedPaymentStatus,
+        subscriptionGranted,
+        existingPaymentStatus: existing?.payment_status,
+        existingPaymentProvider: existing?.payment_provider,
+      }),
       generation_started_at: nowIso,
       generation_progress: 0,
       updated_at: nowIso,
