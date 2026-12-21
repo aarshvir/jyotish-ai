@@ -43,6 +43,7 @@ import { assertRequiredScriptureGrounding } from '@/lib/rag/sourceValidation';
 import { notifyReportReady } from '@/lib/notify/reportReady';
 import { civilDateRange, civilDateYmd } from '@/lib/time/localTime';
 import { monthsWithIngressHints } from '@/lib/reports/ingressHints';
+import { isDurableCompleteReport } from '@/lib/reports/forecastDayCount';
 import { NATIVITY_FETCH_ATTEMPTS, NATIVITY_FETCH_TIMEOUT_MS } from '@/lib/agents/nativityBudget';
 
 // ── Pipeline-internal types ──────────────────────────────────────────────────
@@ -572,6 +573,27 @@ export async function generateReportPipeline(
   const rawPersonalContext = typeof input.personalContext === 'string' ? input.personalContext : '';
 
   const db = createServiceClient();
+  // A heal dispatch after 90 minutes can queue a second Inngest run. Concurrency
+  // is 1 per report, so that run starts after the first has often already saved
+  // `complete`. dbInsertGenerating refuses to flip a complete row back to
+  // generating, but the rest of the pipeline used to keep going, rebuild from an
+  // empty checkpoint, and overwrite the finished paid report. Skip every phase
+  // once the stored horizon already matches the plan.
+  {
+    const { data: existingComplete } = await db
+      .from('reports')
+      .select('status, report_data, plan_type')
+      .eq('id', reportId)
+      .maybeSingle();
+    const row = existingComplete as
+      | { status?: string | null; report_data?: unknown; plan_type?: string | null }
+      | null;
+    if (isDurableCompleteReport(row?.status, row?.report_data, row?.plan_type ?? input.planType ?? input.type)) {
+      tlog(`[orchestrator] ${reportId} already complete with a durable horizon — skipping pipeline`);
+      onStep({ type: 'report_completed', reportData: (row?.report_data ?? {}) as ReportData });
+      return;
+    }
+  }
   /** Latest `generation_step` written via dbSetProgress; used when persisting error metadata. */
   let lastGenerationStep: string = PHASE.EPHEMERIS_FETCHING;
   const pipelineT0 = Date.now();
@@ -892,6 +914,19 @@ export async function generateReportPipeline(
     const endD = days?.length ? days[days.length - 1]?.date : undefined;
     const moonPlanets = (nc?.planets as Record<string, { sign?: string }> | undefined)?.Moon;
     const generationTimeSec = Math.round((Date.now() - pipelineT0) / 1000);
+
+    const { data: beforeSave } = await db
+      .from('reports')
+      .select('status, report_data, plan_type')
+      .eq('id', reportId)
+      .maybeSingle();
+    const beforeSaveRow = beforeSave as
+      | { status?: string | null; report_data?: unknown; plan_type?: string | null }
+      | null;
+    if (isDurableCompleteReport(beforeSaveRow?.status, beforeSaveRow?.report_data, beforeSaveRow?.plan_type ?? input.planType ?? input.type)) {
+      tlog(`[orchestrator] dbSaveFinal skipped; ${reportId} is already a durable complete report`);
+      return;
+    }
 
     // Retry up to 2 extra times on transient Supabase errors (network blip, 503, etc.)
     let lastError: Error | null = null;
